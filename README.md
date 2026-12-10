@@ -109,6 +109,15 @@ CDSAPI_URL=https://cds.climate.copernicus.eu/api
 CDSAPI_KEY=YOUR-API-KEY-HERE
 ```
 
+**4. Accept each dataset's licence (required, once per CDS account).** Log in to the CDS, open each dataset you will use, go to its Download tab and accept the terms of use at the bottom of the page. Without this, requests fail with a "required licences not accepted" error:
+
+| Used for | CDS dataset |
+|---|---|
+| Seasonal monthly means (`cds_*` forecasts) | https://cds.climate.copernicus.eu/datasets/seasonal-monthly-single-levels?tab=download |
+| Seasonal rainfall frequency (`--variable rfreq`) | https://cds.climate.copernicus.eu/datasets/seasonal-original-single-levels?tab=download |
+| ERA5-Land monthly means (`era5land`) | https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land-monthly-means?tab=download |
+| ERA5-Land daily (`era5land`, intraseasonal) | https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land?tab=download |
+
 ### S2S Database — dual access (ECDS + MARS)
 
 **Required for:** All `s2sdb_*` sub-seasonal datasets (intraseasonal forecasts).
