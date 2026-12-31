@@ -45,7 +45,7 @@ from typing import Literal
 import numpy as np
 import xarray as xr
 
-from cptdm.request import Request
+from cptdm.request import Request, seasonal_target_months
 
 log = logging.getLogger(__name__)
 
@@ -135,9 +135,9 @@ def step_normalise_coords(ds: xr.Dataset) -> xr.Dataset:
                 ds = ds.isel({dim: 0}).drop_vars(dim, errors="ignore")
                 log.debug("Selected first expver value (production)")
             else:
-                # number dim with size > 1 — squeeze would fail, just warn
-                log.warning("Unexpected multi-valued '%s' dim (size=%d); "
-                            "keeping as-is", dim, ds.sizes[dim])
+                # Ensemble members of a forecast — reduced later in the pipeline
+                log.debug("'%s' dim has %d members; kept for the ensemble step",
+                          dim, ds.sizes[dim])
 
     # Lon: 0–360 → -180–180
     if "lon" in ds.coords and float(ds.lon.max()) > 180:
@@ -356,7 +356,7 @@ def _aggregate_seasonal(
         return ds
 
     # Multi-month: aggregate
-    if variable == "prcp" and request.aggreg == "total":
+    if variable in ("prcp", "rfreq") and request.aggreg == "total":
         ds[pvar] = ds[pvar].sum(dim="leadtime_month", min_count=1)
     else:
         ds[pvar] = ds[pvar].mean(dim="leadtime_month")
@@ -492,16 +492,11 @@ def step_aggregate_obs(ds: xr.Dataset, request: Request) -> xr.Dataset:
         # Target calendar months for this lead.
         # lead_start=1 means the init month itself (CDS convention: leadtime_month=1
         # verifies in the init month, confirmed from GRIB verifyingMonth metadata).
-        target_months = [
-            ((init_month - 1 + (offset - 1)) % 12) + 1
-            for offset in range(request.lead.lead_start, request.lead.lead_end + 1)
-        ]
-
-        # Detect if the target season crosses a calendar year boundary.
-        # This happens when any target month is numerically less than the
-        # first target month, e.g. NDJ from Nov init: N=11, D=12, J=1 — the
-        # January (1) is less than November (11), so it's in the next year.
-        crosses_year = any(m < target_months[0] for m in target_months)
+        # Years in clim_start–clim_end are INIT years, as in the hindcast, so a
+        # target month after New Year is taken from the following calendar year
+        # (e.g. Oct init, lead 4-6 → JFM of init year + 1).
+        targets = seasonal_target_months(init_month, request.lead)
+        target_months = [m for _, m in targets]
 
         chunks = []
         labels = []
@@ -509,9 +504,8 @@ def step_aggregate_obs(ds: xr.Dataset, request: Request) -> xr.Dataset:
         for year in range(clim_start, clim_end + 1):
             # Build month masks, handling cross-year seasons
             month_slices = []
-            for i, m in enumerate(target_months):
-                # If month is earlier in calendar than first target month, it's next year
-                yr = year + 1 if (crosses_year and m < target_months[0]) else year
+            for year_offset, m in targets:
+                yr = year + year_offset
                 mask = (times.month == m) & (times.year == yr)
                 if mask.any():
                     month_slices.append(ds[pvar].isel({time_coord: mask}))

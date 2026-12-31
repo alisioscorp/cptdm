@@ -20,7 +20,7 @@ modifications, forks, or derivative works (contract SEI/25-173).
 -->
 # CPT-DM — Climate Predictability Tool, Data Acquisition and Download Module
 
-**Version:** 1.0.5  
+**Version:** 1.0.6  
 **Produced by:** Alisios Corporation (https://alisioscorporation.com)  
 **Project lead:** Ángel G. Muñoz — angel.g.munoz@alisioscorporation.com  
 **SEI lead:** Simon J. Mason — simon.mason@sei.org  
@@ -249,7 +249,7 @@ cptdm ... --clim 2014-2016 --bbox -5,36,2,42
 ### Seasonal examples
 
 ```bash
-# ECMWF SEAS5 + CHIRPS3, Europe, Mar init, AMJ target season
+# ECMWF SEAS5 + CHIRPS3, Europe, Mar init, MAM target season
 # Uses default clim 1993-2016 (24 years)
 cptdm \
   --timescale seasonal \
@@ -352,7 +352,10 @@ Optional:
   --aggreg TEXT       total | mean (auto-set by variable)
   --anomalies         Output anomalies instead of full field
   --wetdthresh FLOAT  Wet-day threshold mm/day for rfreq (default: 1.0)
-  --clim TEXT         Climatology period YYYY-YYYY (default: from registry)
+  --clim TEXT         Climatology period YYYY-YYYY (default: from registry).
+                      Years are initialisation years for all datasets: an
+                      October init with --lead 4-6 and --clim 1991-2020 gives
+                      JFM 1992 to JFM 2021 in the hindcast and in the obs.
   --ensemble-stat     median | mean (default: median)
   --outdir PATH       Output directory (default: ./CPTFiles)
   --cache-dir PATH    Cache directory (default: ./CPTFiles/cache)
@@ -437,6 +440,7 @@ No credentials required. Real-time forecasts from weather.ou.edu. New forecasts 
 | ID | Source | Variable | Notes |
 |---|---|---|---|
 | `ersst5` | NOAA ERSSTv5 | sst | Paired with any seasonal predictand |
+| `ersst6` | NOAA ERSSTv6 | sst | Paired with any seasonal predictand |
 | `roni` | NOAA CPC RONI | enso_index | Paired with any seasonal predictand |
 
 > **Note:** Index/station datasets (`roni`, `enso_index`) have no spatial dimension.
@@ -448,7 +452,9 @@ No credentials required. Real-time forecasts from weather.ou.edu. New forecasts 
 >
 > Note: --lead 1-1 selects the single RONI value for the init month (MAM
 > for a March init). Use --lead 1-1 for RONI — it is already a 3-month
-> running mean and does not need further aggregation.
+> running mean and does not need further aggregation. NOAA dates DJF by its
+> January (DJF 1998 = Dec 1997 to Feb 1998); CPT-DM writes it by its first
+> month (1997-12/02), as for every other dataset.
 > ```
 
 ---
@@ -550,7 +556,11 @@ cptdm --timescale intraseasonal --dataset subc_emean \
 
 **CDS year filtering:** The CDS API downloads only the years specified by `--clim` — not the entire hindcast archive. A shorter `--clim` produces faster downloads.
 
-**C3S rfreq:** Uses `seasonal-original-single-levels` daily product. Available from all C3S models (ECMWF, NCEP, ECCC, UKMO, Météo-France, CMCC, DWD, JMA). Not available for NMME models, which are monthly-only. Slower than monthly — allow 5–10 min per run.
+**Cache updates:** ERSST, RONI and the CHIRPS files of the current and previous year are downloaded again automatically when the source has published a newer version. Use `--no-cache` to force a fresh download of everything, and always when changing `--bbox`.
+
+**Seasons that cross New Year:** If the months of the last season are not published yet, CPT-DM warns and writes the observations without that season.
+
+**C3S rfreq:** Number of days in the season with rainfall above the threshold, averaged over the ensemble members. Uses the `seasonal-original-single-levels` daily product. Available from all C3S models (ECMWF, NCEP, ECCC, UKMO, Météo-France, CMCC, DWD, JMA). Not available for NMME models, which are monthly-only. Slower than monthly — allow 5–10 min per run.
 
 **NMME hindcasts:** Year-by-year ensemble-mean files are downloaded from `ftp.cpc.ncep.noaa.gov/International/nmme/netcdf/`. Each year is a separate ~3 MB file, so `--clim 2015-2016` downloads only 2 files. The full default period (1991–2020) downloads 30 files (~90 MB total).
 

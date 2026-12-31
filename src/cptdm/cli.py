@@ -631,8 +631,11 @@ def main(
     if not quiet:
         print_banner()
 
-    # ── 1c. Validate credentials early — skip in dry-run ──────────────
-    if not dry_run_resolved:
+    # ── 1c. CDS credentials check, run early for CDS datasets only ─────
+    # (NMME, CHIRPS, CRU, ERSST, RONI and SubC need no account; S2S has its own)
+    def _check_cds_credentials() -> None:
+        if dry_run_resolved:
+            return
         try:
             validate_cds_credentials(credentials)
         except CredentialError as exc:
@@ -642,6 +645,8 @@ def main(
     # ── 1d. --full-obs early path (bypass normal pipeline) ────────────
     full_obs_str = _get(full_obs, "full_obs")
     if full_obs_str:
+        if obs_dataset != "chirps3":
+            _check_cds_credentials()
         _run_full_obs(
             full_obs_str=full_obs_str,
             obs_dataset=obs_dataset,
@@ -706,6 +711,9 @@ def main(
         except ValueError as exc:
             click.echo(f"ERROR: {exc}", err=True)
             sys.exit(2)
+
+    if any(reg[d].provider == "cds" for d in (dataset, obs_dataset) if d):
+        _check_cds_credentials()
 
     # ── 5. Parse init date ─────────────────────────────────────────────
     timescale_lower = timescale.lower()

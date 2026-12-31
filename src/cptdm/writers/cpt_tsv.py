@@ -322,7 +322,10 @@ def _write_single_field(
                 tgt_m_end = ((tgt_m_start - 1 + 2) % 12) + 1
         else:
             tgt_m_start = tgt_m_end = init_m
-        tgt_year = request.init.year + request.season_year_offset
+        # Year of the FIRST target month, as in the hindcast and obs headers
+        tgt_year = request.init.year
+        if request.lead:
+            tgt_year += (init_m - 1 + request.lead.lead_start - 1) // 12
         s_tag = f"{request.init.year}-{init_m:02d}-01"
         t_tag = f"{tgt_year}-{tgt_m_start:02d}/{tgt_m_end:02d}"
 

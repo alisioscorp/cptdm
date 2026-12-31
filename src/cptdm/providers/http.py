@@ -35,13 +35,15 @@ from __future__ import annotations
 
 import logging
 import shutil
+from datetime import date
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import requests
 import xarray as xr
 
 from cptdm.registry.loader import DatasetEntry
-from cptdm.request import Request
+from cptdm.request import Request, seasonal_target_months
 
 log = logging.getLogger(__name__)
 _CHUNK = 1024 * 1024   # 1 MB streaming chunks
@@ -91,42 +93,46 @@ class HTTPProvider:
             daily_url = p["daily_url"]
             pattern_d = p["file_pattern_daily"]
 
-            # Derive the target calendar months from the lead spec so we only
-            # download the months we actually need (e.g. AMJ → [4, 5, 6])
+            # Only the months needed: (year, month) of each target season, with
+            # clim years as init years (lead 1 = init month).
             if request.lead and request.timescale == "seasonal":
-                target_months = [
-                    (request.init.month - 1 + lm) % 12 + 1
-                    for lm in range(request.lead.lead_start,
-                                    request.lead.lead_end + 1)
-                ]
+                targets = seasonal_target_months(request.init.month, request.lead)
             else:
-                target_months = list(range(1, 13))  # fallback: all months
+                targets = [(0, m) for m in range(1, 13)]  # fallback: all months
+            year_months = sorted({(y + o, m) for y in range(clim_start, clim_end + 1)
+                                  for o, m in targets})
 
             log.info("CHIRPS v3: fetching daily rfreq %d–%d, months %s "
                      "(threshold %.1f mm/day)",
-                     clim_start, clim_end, target_months, threshold)
+                     clim_start, clim_end, [m for _, m in targets], threshold)
 
             datasets = []
-            for year in range(clim_start, clim_end + 1):
-                for month in target_months:
-                    fname = (pattern_d
-                             .replace("{YYYY}", str(year))
-                             .replace("{MM}", f"{month:02d}"))
-                    local = cache_dir / "chirps_daily" / fname
-                    if not local.exists() or request.no_cache:
+            for year, month in year_months:
+                fname = (pattern_d
+                         .replace("{YYYY}", str(year))
+                         .replace("{MM}", f"{month:02d}"))
+                local = cache_dir / "chirps_daily" / fname
+                if not local.exists() or request.no_cache:
+                    try:
                         _download_file(daily_url + fname, local)
-                    else:
-                        log.debug("  cached: %s", fname)
-                    ds = xr.open_dataset(local)
-                    ds = _normalise_coords(ds)
-                    ds = _subset_bbox(ds, request.bbox)
-                    # Count days where precip > threshold
-                    wet = (ds["precip"] > threshold).sum(dim="time", skipna=True)
-                    # Assign a monthly timestamp
-                    import pandas as pd
-                    ts = pd.Timestamp(year=year, month=month, day=1)
-                    wet = wet.expand_dims({"time": [np.datetime64(ts)]})
-                    datasets.append(wet.to_dataset(name="rfreq"))
+                    except requests.HTTPError as exc:
+                        if year <= clim_end:
+                            raise
+                        log.warning("CHIRPS v3: %s not available — the last season "
+                                    "will be skipped. %s", fname, exc)
+                        continue
+                else:
+                    log.debug("  cached: %s", fname)
+                ds = xr.open_dataset(local)
+                ds = _normalise_coords(ds)
+                ds = _subset_bbox(ds, request.bbox)
+                # Count days where precip > threshold
+                wet = (ds["precip"] > threshold).sum(dim="time", skipna=True)
+                # Assign a monthly timestamp
+                import pandas as pd
+                ts = pd.Timestamp(year=year, month=month, day=1)
+                wet = wet.expand_dims({"time": [np.datetime64(ts)]})
+                datasets.append(wet.to_dataset(name="rfreq"))
 
             merged = xr.concat(datasets, dim="time")
             log.info("CHIRPS v3 rfreq: %d months loaded (%d–%d)",
@@ -143,13 +149,20 @@ class HTTPProvider:
             log.info("CHIRPS v3: fetching %d–%d", clim_start, clim_end)
 
             datasets = []
-            for year in range(clim_start, clim_end + 1):
+            last_year = clim_end + _years_after_init(request)
+            for year in range(clim_start, last_year + 1):
                 fname = pattern.replace("{YYYY}", str(year))
                 local = cache_dir / "chirps" / fname
-                if not local.exists() or request.no_cache:
-                    _download_file(base_url + fname, local)
-                else:
-                    log.info("  cached: %s", fname)
+                try:
+                    # Files of the current and previous year still grow at source
+                    _get_cached(base_url + fname, local, request.no_cache,
+                                check_update=year >= date.today().year - 1)
+                except requests.HTTPError as exc:
+                    if year <= clim_end:
+                        raise
+                    log.warning("CHIRPS v3: %d not available — the last season "
+                                "will be skipped. %s", year, exc)
+                    continue
                 ds = xr.open_dataset(local)
                 ds = _normalise_coords(ds)
                 ds = _subset_bbox(ds, request.bbox)
@@ -211,7 +224,9 @@ class HTTPProvider:
 
         clim_start = request.clim_start or self.entry.clim_years[0]
         clim_end   = request.clim_end   or self.entry.clim_years[1]
-        ds = ds.sel(time=slice(f"{clim_start}-01", f"{clim_end}-12"))
+        # Clim years are init years: include the months after New Year
+        last_year = clim_end + _years_after_init(request)
+        ds = ds.sel(time=slice(f"{clim_start}-01", f"{last_year}-12"))
         return {"obs": ds}
 
     # ------------------------------------------------------------------
@@ -441,12 +456,9 @@ class HTTPProvider:
         p     = self.entry.http_params
         fname = p["file_pattern"]
         url   = p["base_url"].rstrip("/") + "/" + fname
-        local = cache_dir / "ersst" / fname
-
-        if not local.exists() or request.no_cache:
-            _download_file(url, local)
-        else:
-            log.info("ERSST: cached %s", fname)
+        # v5 and v6 are published under the same file name: keep them apart
+        local = cache_dir / "ersst" / f"{self.entry.short_label or 'ersst'}_{fname}"
+        _get_cached(url, local, request.no_cache, check_update=True)
 
         ds = xr.open_dataset(local)
 
@@ -481,7 +493,9 @@ class HTTPProvider:
 
         clim_start = request.clim_start or self.entry.clim_years[0]
         clim_end   = request.clim_end   or self.entry.clim_years[1]
-        ds = ds.sel(time=slice(f"{clim_start}-01", f"{clim_end}-12"))
+        # Clim years are init years: include the months after New Year
+        last_year = clim_end + _years_after_init(request)
+        ds = ds.sel(time=slice(f"{clim_start}-01", f"{last_year}-12"))
 
         log.info("ERSST: %d months loaded (%d–%d)", len(ds.time), clim_start, clim_end)
         return {"obs": ds}
@@ -505,10 +519,7 @@ class HTTPProvider:
             "https://www.cpc.ncep.noaa.gov/data/indices/RONI.ascii.txt")
 
         local = cache_dir / "roni" / "RONI.ascii.txt"
-        if not local.exists() or request.no_cache:
-            _download_file(data_url, local)
-        else:
-            log.info("RONI: cached")
+        _get_cached(data_url, local, request.no_cache, check_update=True)
 
         # RONI.ascii.txt format: SEASON YEAR VALUE
         # e.g.  MAM 2019 0.34   (3-month running mean)
@@ -536,6 +547,8 @@ class HTTPProvider:
                     month  = SEASON_FIRST.get(season)
                     if month is None:
                         continue
+                    if season == "DJF":
+                        year -= 1   # CPC dates DJF by its January; December is the year before
                     rows.append((year, month, val))
                 except (ValueError, IndexError):
                     continue
@@ -557,7 +570,8 @@ class HTTPProvider:
         ds = ds.sortby("time")
         if request.clim_start and request.clim_end:
             ds = ds.sel(time=slice(
-                f"{request.clim_start}-01", f"{request.clim_end}-12"
+                f"{request.clim_start}-01",
+                f"{request.clim_end + _years_after_init(request)}-12"
             ))
         log.info("RONI: %d seasons loaded", len(ds.time))
         return {"obs": ds}
@@ -566,6 +580,47 @@ class HTTPProvider:
 # ---------------------------------------------------------------------------
 # Shared utilities
 # ---------------------------------------------------------------------------
+
+def _years_after_init(request: Request) -> int:
+    """Calendar years the target season extends beyond the init year (0 or 1)."""
+    if request.timescale != "seasonal" or not request.lead:
+        return 0
+    return max(o for o, _ in seasonal_target_months(request.init.month, request.lead))
+
+
+def _source_is_newer(url: str, local: Path, timeout: int = 30) -> bool:
+    """True if the server's Last-Modified is later than the cached copy."""
+    try:
+        resp = requests.head(url, timeout=timeout, allow_redirects=True)
+        resp.raise_for_status()
+        stamp = resp.headers.get("Last-Modified")
+        if not stamp:
+            return False
+        return parsedate_to_datetime(stamp).timestamp() > local.stat().st_mtime
+    except Exception as exc:
+        log.info("  could not check %s for updates (%s); using the cached copy",
+                 local.name, exc.__class__.__name__)
+        return False
+
+
+def _get_cached(url: str, local: Path, no_cache: bool, check_update: bool = False) -> None:
+    """
+    Download url → local unless a cached copy exists.  With check_update, the
+    cached copy is replaced when the source has been updated since it was saved;
+    if that download fails, the cached copy is kept and used.
+    """
+    if not local.exists() or no_cache:
+        _download_file(url, local)
+    elif check_update and _source_is_newer(url, local):
+        log.info("  source updated since last download, refreshing: %s", local.name)
+        local.with_suffix(local.suffix + ".part").unlink(missing_ok=True)
+        try:
+            _download_file(url, local)
+        except Exception as exc:
+            log.warning("  refresh failed, using the cached copy of %s: %s", local.name, exc)
+    else:
+        log.info("  cached: %s", local.name)
+
 
 def _download_file(url: str, dest: Path, timeout: int = 120) -> None:
     """
@@ -589,7 +644,7 @@ def _download_file(url: str, dest: Path, timeout: int = 120) -> None:
         resp = requests.get(url, stream=True, timeout=timeout, headers=headers)
 
         if resp.status_code == 416:
-            tmp.rename(dest)
+            tmp.replace(dest)
             return
 
         resp.raise_for_status()
@@ -621,7 +676,7 @@ def _download_file(url: str, dest: Path, timeout: int = 120) -> None:
             sys.stdout.write(f"\r    {fname}  100%  ({total/1e6:.1f} MB) — done\n")
             sys.stdout.flush()
 
-        tmp.rename(dest)
+        tmp.replace(dest)
         log.info("  Saved: %s  (%.1f MB)", dest.name, dest.stat().st_size / 1e6)
 
     except requests.HTTPError as exc:

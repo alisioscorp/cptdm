@@ -43,13 +43,14 @@ from __future__ import annotations
 
 import calendar
 import logging
+from datetime import date
 from pathlib import Path
 
 import numpy as np
 import xarray as xr
 
 from cptdm.registry.loader import DatasetEntry
-from cptdm.request import Request
+from cptdm.request import Request, seasonal_target_months
 
 log = logging.getLogger(__name__)
 
@@ -287,45 +288,63 @@ class CDSProvider:
         years_all = list(range(clim_start, clim_end + 1))
 
         if request.timescale == "seasonal" and request.lead:
-            # Target months = init_month + lead offsets
-            init_m = request.init.month
-            target_months = sorted(set(
-                ((init_m - 1 + offset) % 12) + 1
-                for offset in range(request.lead.lead_start, request.lead.lead_end + 1)
-            ))
+            targets = seasonal_target_months(request.init.month, request.lead)
+            target_months = sorted({m for _, m in targets})
+            # Months of the last season that fall after New Year
+            next_months = sorted({m for o, m in targets if o > 0})
         else:
             target_months = list(range(1, 13))
+            next_months = []
 
         rean_path = cache_dir / self._rean_filename(request)
+        parts = [self._fetch_era5land_part(
+            request, p, var_cfg, years_all, target_months, rean_path)]
 
-        if rean_path.exists() and not request.no_cache:
-            log.info("Loading ERA5-Land from cache: %s", rean_path)
-            rean_path = _ensure_netcdf(rean_path)
-            ds = xr.open_dataset(rean_path)
-            return self._normalise_coords(ds)
+        if next_months:
+            year = clim_end + 1
+            next_path = rean_path.with_name(f"{rean_path.stem}_next{year}.nc")
+            try:
+                parts.append(self._fetch_era5land_part(
+                    request, p, var_cfg, [year], next_months, next_path))
+            except Exception as exc:
+                log.warning("ERA5-Land: %d (months %s) not available — the last "
+                            "season will be skipped. %s", year, next_months, exc)
 
-        log.info("Downloading ERA5-Land from CDS …")
+        if len(parts) == 1:
+            return parts[0]
+        return _concat_time(parts)
 
-        api_request = {
-            "variable": [var_cfg["cds_name"]],
-            "product_type": p["product_type"],
-            "year": [str(y) for y in years_all],
-            "month": [f"{m:02d}" for m in target_months],
-            "time": "00:00",
-            "area": self._bbox_to_area(request.bbox),
-            "data_format": "netcdf",
-        }
-
-        log.debug("CDS ERA5-Land request: %s", api_request)
-        client = self._get_client()
-        client.retrieve(p["dataset"], api_request, target=str(rean_path))
+    def _fetch_era5land_part(
+        self,
+        request: Request,
+        p: dict,
+        var_cfg: dict,
+        years: list[int],
+        months: list[int],
+        path: Path,
+    ) -> xr.Dataset:
+        """Download (or load from cache) ERA5-Land monthly means for years × months."""
+        if path.exists() and not request.no_cache:
+            log.info("Loading ERA5-Land from cache: %s", path)
+        else:
+            log.info("Downloading ERA5-Land from CDS …")
+            api_request = {
+                "variable": [var_cfg["cds_name"]],
+                "product_type": p["product_type"],
+                "year": [str(y) for y in years],
+                "month": [f"{m:02d}" for m in months],
+                "time": "00:00",
+                "area": self._bbox_to_area(request.bbox),
+                "data_format": "netcdf",
+            }
+            log.debug("CDS ERA5-Land request: %s", api_request)
+            client = self._get_client()
+            client.retrieve(p["dataset"], api_request, target=str(path))
 
         # CDS Beta API sometimes returns a zip archive instead of a raw NetCDF
         # when multiple months/years are requested.  Detect and unpack it.
-        rean_path = _ensure_netcdf(rean_path)
-
-        ds = xr.open_dataset(rean_path)
-        return self._normalise_coords(ds)
+        path = _ensure_netcdf(path)
+        return self._normalise_coords(xr.open_dataset(path))
 
     # ------------------------------------------------------------------
     # Helpers
@@ -389,13 +408,12 @@ class CDSProvider:
         """
         Download daily precipitation from seasonal-original-single-levels,
         count wet days per lead month, and return as hindcast (and forecast) Dataset.
-        Only supported for ECMWF SEAS5 which provides daily data on CDS.
         """
         import numpy as np
         import pandas as pd
 
         threshold_mm = float(getattr(request, "wet_day_threshold", 1.0))
-        # CDS daily tp is in metres; convert threshold to metres
+        # CDS daily tp is in metres, accumulated from the forecast start
         threshold_m = threshold_mm / 1000.0
 
         clim_start = request.clim_start or self.entry.clim_years[0]
@@ -417,7 +435,7 @@ class CDSProvider:
             lead_slices = []
             for lead in leadtime_months:
                 cache_fname = (
-                    f"rfreq_daily_{p['originating_centre']}_{year}"
+                    f"rfreq_accum_{p['originating_centre']}_{year}"
                     f"_init{request.init.month:02d}_lead{lead}.nc"
                 )
                 local = cache_dir / "cds_rfreq" / cache_fname
@@ -432,7 +450,7 @@ class CDSProvider:
                         "month": [f"{request.init.month:02d}"],
                         "day":   ["01"],
                         "leadtime_hour": self._month_leadtime_hours(
-                            request.init.month, lead),
+                            year, request.init.month, lead),
                         "data_format": "netcdf",
                         "area": self._bbox_to_area(request.bbox),
                     }
@@ -444,33 +462,9 @@ class CDSProvider:
                 else:
                     log.debug("  rfreq cached: %s", cache_fname)
 
-                ds_day = xr.open_dataset(local)
-                ds_day = self._normalise_coords(ds_day)
-                nc_var = var_cfg.get("nc_var", "tp")
-                if nc_var not in ds_day.data_vars:
-                    nc_var = list(ds_day.data_vars)[0]
-
-                # Sum days with tp > threshold; average over ensemble members
-                time_like = [d for d in ds_day[nc_var].dims
-                             if d in ("time", "step") or "step" in d]
-                wet = (ds_day[nc_var] > threshold_m).sum(
-                    dim=time_like, skipna=True)
-                if "number" in wet.dims:
-                    wet = wet.mean(dim="number", skipna=True)
-
-                # Keep only lat/lon dims — drop everything else
-                keep_dims = {"lat", "lon", "latitude", "longitude"}
-                for d in list(wet.dims):
-                    if d not in keep_dims:
-                        if wet.sizes[d] == 1:
-                            wet = wet.squeeze(d, drop=True)
-                        else:
-                            wet = wet.isel({d: 0}, drop=True)
-                # Drop all non-spatial coordinates
-                drop_coords = [c for c in wet.coords
-                               if c not in keep_dims]
-                if drop_coords:
-                    wet = wet.drop_vars(drop_coords)
+                wet = self._count_wet_days(
+                    local, var_cfg, threshold_m,
+                    self._month_leadtime_hours(year, request.init.month, lead))
 
                 wet = wet.expand_dims({"leadtime_month": [lead]})
                 lead_slices.append(wet)
@@ -499,7 +493,7 @@ class CDSProvider:
                 fcast_cubes = []
                 for lead in leadtime_months:
                     cache_fname = (
-                        f"rfreq_daily_{p['originating_centre']}_{request.init.year}"
+                        f"rfreq_accum_{p['originating_centre']}_{request.init.year}"
                         f"_init{request.init.month:02d}_lead{lead}_fcast.nc"
                     )
                     local = cache_dir / "cds_rfreq" / cache_fname
@@ -512,31 +506,17 @@ class CDSProvider:
                             "month": [f"{request.init.month:02d}"],
                             "day":   ["01"],
                             "leadtime_hour": self._month_leadtime_hours(
-                                request.init.month, lead),
+                                request.init.year, request.init.month, lead),
                             "data_format": "netcdf",
                             "area": self._bbox_to_area(request.bbox),
                         }
                         client = self._get_client()
                         client.retrieve(dataset_daily, api_req, target=str(local))
                         local = _ensure_netcdf(local)
-                    ds_day = xr.open_dataset(local)
-                    ds_day = self._normalise_coords(ds_day)
-                    nc_var = var_cfg.get("nc_var", "tp")
-                    if nc_var not in ds_day.data_vars:
-                        nc_var = list(ds_day.data_vars)[0]
-                    time_like = [d for d in ds_day[nc_var].dims
-                                 if d in ("time", "step") or "step" in d]
-                    wet = (ds_day[nc_var] > threshold_m).sum(
-                        dim=time_like, skipna=True)
-                    if "number" in wet.dims:
-                        wet = wet.mean(dim="number", skipna=True)
-                    keep_dims = {"lat", "lon", "latitude", "longitude"}
-                    for d in list(wet.dims):
-                        if d not in keep_dims:
-                            wet = wet.squeeze(d, drop=True) if wet.sizes[d] == 1 else wet.isel({d: 0}, drop=True)
-                    drop_coords = [c for c in wet.coords if c not in keep_dims]
-                    if drop_coords:
-                        wet = wet.drop_vars(drop_coords)
+                    wet = self._count_wet_days(
+                        local, var_cfg, threshold_m,
+                        self._month_leadtime_hours(
+                            request.init.year, request.init.month, lead))
                     wet = wet.expand_dims({"leadtime_month": [lead]})
                     fcast_cubes.append(wet)
                 fcast_da = xr.concat(fcast_cubes, dim="leadtime_month",
@@ -550,24 +530,66 @@ class CDSProvider:
         return results
 
     @staticmethod
-    def _month_leadtime_hours(init_month: int, lead_month_offset: int) -> list[str]:
+    def _month_leadtime_hours(init_year: int, init_month: int, lead: int) -> list[str]:
         """
-        Return the list of hourly leadtime steps that fall within the target
-        calendar month, given an init month and a lead offset (1-based).
-        Used for daily seasonal-original-single-levels requests.
+        leadtime_hour steps needed for the daily rainfall of one target month
+        (lead 1 = init month), for a forecast starting on day 1 of init_month.
+
+        CDS daily precipitation is accumulated from the start of the forecast,
+        so step h closes day h/24.  Daily totals are differences of consecutive
+        steps: every month after the first also needs the step that closes the
+        previous month.
         """
-        import calendar
-        target_month = (init_month - 1 + lead_month_offset) % 12 + 1
-        target_year  = 2000 + (1 if init_month - 1 + lead_month_offset >= 12 else 0)
-        days_in_month = calendar.monthrange(target_year, target_month)[1]
-        # Lead hours are cumulative from init date (assumed 1st of init month)
-        # Start hour of target month
-        hours_before = sum(
-            calendar.monthrange(target_year, (init_month - 1 + lm) % 12 + 1)[1]
-            for lm in range(1, lead_month_offset)
-        )
-        start_h = hours_before * 24 + 24   # +24 because leadtime_hour starts at 24
-        return [str(start_h + d * 24) for d in range(days_in_month)]
+        start = date(init_year, init_month, 1)
+        k = init_month - 1 + lead - 1
+        year, month = init_year + k // 12, k % 12 + 1
+        before = (date(year, month, 1) - start).days          # days already elapsed
+        ndays = calendar.monthrange(year, month)[1]
+        first = before if before > 0 else 1
+        return [str(24 * d) for d in range(first, before + ndays + 1)]
+
+    def _count_wet_days(
+        self,
+        path: Path,
+        var_cfg: dict,
+        threshold_m: float,
+        hours: list[str],
+    ) -> xr.DataArray:
+        """
+        Ensemble-mean number of days with rainfall above threshold_m, (lat, lon).
+
+        `hours` are the requested accumulation steps, in increasing order.
+        """
+        ds = self._normalise_coords(xr.open_dataset(path, decode_timedelta=False))
+        nc_var = var_cfg.get("nc_var", "tp")
+        if nc_var not in ds.data_vars:
+            nc_var = list(ds.data_vars)[0]
+        tp = ds[nc_var]
+
+        # Step dimension: 'forecast_period' in CDS NetCDF, 'step' in cfgrib-style files
+        step_dim = next((d for d in ("forecast_period", "step", "leadtime_hour", "time",
+                                     "valid_time") if tp.sizes.get(d, 0) > 1), None)
+        if step_dim is None or tp.sizes[step_dim] != len(hours):
+            raise ValueError(
+                f"rfreq: expected {len(hours)} daily steps in {path.name}, "
+                f"found dimensions {dict(tp.sizes)}")
+        tp = tp.sortby(step_dim)
+
+        # Accumulated → daily totals. The first month starts from zero.
+        daily = tp.diff(step_dim)
+        if int(hours[0]) == 24:
+            daily = xr.concat([tp.isel({step_dim: slice(0, 1)}), daily], dim=step_dim)
+
+        ndays = daily.sizes[step_dim]
+        wet = (daily > threshold_m).astype(float).where(daily.notnull()).sum(
+            dim=step_dim, min_count=ndays)
+        if "number" in wet.dims:
+            wet = wet.mean(dim="number", skipna=True)
+
+        # Keep only lat/lon
+        for d in [d for d in wet.dims if d not in ("lat", "lon")]:
+            wet = wet.isel({d: 0}, drop=True)
+        return wet.drop_vars([c for c in wet.coords if c not in ("lat", "lon")])
 
     def _hcast_cache_path(self, request: Request, cache_dir: Path) -> Path:
         p = self.entry.cds_params
@@ -592,7 +614,19 @@ class CDSProvider:
     def _rean_filename(self, request: Request) -> str:
         init_str = request.init.strftime("%Y%m")
         clim_str = f"{request.clim_start}-{request.clim_end}"
-        return f"rean_era5land_{request.variable}_{init_str}_{clim_str}.nc"
+        lead_str = (f"_lead{request.lead.lead_start}-{request.lead.lead_end}"
+                    if request.lead else "")
+        return f"rean_era5land_{request.variable}_{init_str}{lead_str}_{clim_str}.nc"
+
+
+def _concat_time(parts: list[xr.Dataset]) -> xr.Dataset:
+    """Join datasets along their time dimension, dropping non-dimension CDS extras."""
+    dim = "valid_time" if "valid_time" in parts[0].dims else "time"
+    clean = [ds.drop_vars([c for c in ("expver", "number")
+                           if c in ds.coords and c not in ds.dims])
+             for ds in parts]
+    return xr.concat(clean, dim=dim).sortby(dim)
+
 
 def _ensure_netcdf(path: Path) -> Path:
     """

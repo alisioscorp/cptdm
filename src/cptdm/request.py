@@ -90,8 +90,8 @@ DEFAULT_AGGREG = {
 @dataclass
 class SeasonalLead:
     """A resolved seasonal lead: start and end month offsets from init month."""
-    lead_start: int   # e.g. 1  (month after init)
-    lead_end: int     # e.g. 3  (3 months after init)
+    lead_start: int   # e.g. 1  (the init month itself)
+    lead_end: int     # e.g. 3  (two months after init)
 
     @property
     def n_months(self) -> int:
@@ -119,7 +119,7 @@ def parse_seasonal_lead(lead_str: str, init_month: int) -> SeasonalLead:
       "JJA"    → same
       "SON"    → same
 
-    Lead 0 = init month itself; lead 1 = first month after init.
+    Lead 1 = init month itself (CDS convention); lead 2 = first month after init.
     """
     lead_str = lead_str.strip().upper()
 
@@ -246,6 +246,22 @@ def parse_intraseasonal_lead(
 # ---------------------------------------------------------------------------
 # Target season label (for filename)
 # ---------------------------------------------------------------------------
+
+def seasonal_target_months(init_month: int, lead: SeasonalLead) -> list[tuple[int, int]]:
+    """
+    Target months of a seasonal lead as [(year_offset, month), ...].
+
+    Single source of truth for the lead convention: lead 1 = init month (CDS).
+    year_offset is relative to the init year (0 = same year, 1 = next year).
+
+    Example: init_month=11, lead 1-3 → [(0, 11), (0, 12), (1, 1)]
+    """
+    out = []
+    for lm in range(lead.lead_start, lead.lead_end + 1):
+        k = init_month - 1 + lm - 1
+        out.append((k // 12, k % 12 + 1))
+    return out
+
 
 def seasonal_target_label(init_month: int, lead: SeasonalLead) -> tuple[str, int]:
     """
